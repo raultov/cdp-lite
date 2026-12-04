@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-04
+
 ### Fixed
 
 - A message holding a lone UTF-16 surrogate escape (`\ud800`: a page's string
