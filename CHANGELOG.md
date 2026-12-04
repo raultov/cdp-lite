@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A message holding a lone UTF-16 surrogate escape (`\ud800`: a page's string
+  with half of a pair, returned, thrown or logged) ended the connection:
+  serde_json refuses such an escape, and the reader stopped at the first
+  message it could not parse, failing every pending command with
+  `Disconnected`. Each lone surrogate escape is now read as U+FFFD, and a
+  message that still cannot be parsed is skipped, logged with its size only:
+  a reply among them gets to no command, which fails at its timeout instead
+  (browser-control-mcp#262).
+
 ## [0.3.2] - 2026-11-08
 
 ### Fixed

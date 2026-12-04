@@ -2,6 +2,7 @@ use crate::error::{CdpError, CdpResult};
 use crate::event_filter::EventFilter;
 use crate::protocol::{WsCommand, WsResponse};
 use crate::rest_client::get_websocket_url;
+use crate::well_formed::well_formed;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -328,7 +329,10 @@ async fn write_commands(
     }
 }
 
-/// Reader task: demultiplexes everything the browser sends back.
+/// Reader task: demultiplexes everything the browser sends back. A message
+/// is read with its lone surrogate escapes replaced ([`well_formed`]), and
+/// one that still cannot be parsed is skipped: a single message must never
+/// end the connection, and fail every pending command with it.
 async fn read_messages(
     mut ws_source: SplitStream<CdpWebSocket>,
     pending_requests: PendingRequests,
@@ -340,8 +344,15 @@ async fn read_messages(
             let msg = result_stream.map_err(CdpError::from)?;
 
             if let Message::Text(received_text) = msg {
-                let response: WsResponse = serde_json::from_str(&received_text)?;
-                route_message(response, &pending_requests, &event_tx, &received_text)?;
+                let text = well_formed(&received_text);
+                match serde_json::from_str::<WsResponse>(&text) {
+                    Ok(response) => route_message(response, &pending_requests, &event_tx, &text)?,
+                    // Never the content: messages can carry page data.
+                    Err(error) => debug!(
+                        "Discarded an unparsable CDP message of {} bytes: {error}",
+                        text.len()
+                    ),
+                }
             }
         }
         Ok(())
@@ -464,6 +475,55 @@ mod tests {
         let reply = reply.expect("the 20 MiB reply should arrive");
         let value = reply.result.unwrap()["value"].as_str().unwrap().len();
         assert_eq!(value, 20 << 20);
+    }
+
+    /// A message holding a lone surrogate escape (a page's string with half
+    /// of a pair, which Chrome writes as `\ud800`) reaches its caller with
+    /// U+FFFD in its place, and a frame that still cannot be parsed is
+    /// skipped: either one ended the connection, and every pending command
+    /// failed with `Disconnected` (browser-control-mcp#262).
+    #[tokio::test]
+    async fn test_lone_surrogates_and_unparsable_frames_keep_the_connection() {
+        use tokio::net::TcpListener;
+        // Given a server that answers a command with a frame that is not JSON,
+        // then an event and the reply, each holding "\ud800"
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(Message::Text(command))) = socket.next().await else {
+                return;
+            };
+            let id = serde_json::from_str::<Value>(&command).unwrap()["id"].clone();
+            let event = r#"{"method":"Runtime.consoleAPICalled","params":{"text":"c\ud800"}}"#;
+            let reply = format!(r#"{{"id":{id},"result":{{"value":"a\ud800b"}}}}"#);
+            for frame in ["not json {".to_string(), event.to_string(), reply] {
+                socket.send(Message::text(frame)).await.unwrap();
+            }
+            let _ = socket.next().await;
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let mut events = client.on_domain("Runtime");
+
+        // When a command gets those frames
+        let reply = client
+            .send_raw_command("Runtime.evaluate", serde_json::json!({}))
+            .await;
+
+        // Then the reply and the event arrive, with U+FFFD for the lone half
+        let reply = reply.expect("the reply should arrive");
+        assert_eq!(reply.result.unwrap()["value"], "a\u{FFFD}b");
+        let event = timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("an event within 2 s")
+            .expect("the stream is open")
+            .expect("not a lag");
+        assert_eq!(event.params.unwrap()["text"], "c\u{FFFD}");
+        // And the connection is still up
+        assert!(client.is_alive.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

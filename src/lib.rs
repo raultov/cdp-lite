@@ -96,3 +96,4 @@ pub mod event_filter;
 pub mod protocol;
 mod rest_client;
 pub mod tab;
+mod well_formed;

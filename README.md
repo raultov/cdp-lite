@@ -143,6 +143,17 @@ A connection accepts WebSocket messages up to `client::MAX_MESSAGE_SIZE`
 WebSocket library's default 16 MiB frame limit used to close the connection on
 a larger reply (a huge `Runtime.evaluate` result, a big page or script source).
 
+### Lone surrogates and unparsable messages
+
+A page can hold a string with half of a UTF-16 surrogate pair (`'a\ud800'`),
+which Chrome writes in its JSON as the escape `\ud800`. Rust strings cannot
+hold it and serde_json refuses it, so such a message, a reply or an event (a
+console message), used to end the connection. Every message now has each lone
+surrogate escape replaced by `\ufffd` (U+FFFD) before it is parsed, as
+`String.prototype.toWellFormed` does in the page; a surrogate pair is kept. A
+message that still cannot be parsed is logged (its size, never its content)
+and skipped: it no longer closes the connection.
+
 ### Fire-and-forget commands and cancellation
 
 Dropping a command future before its reply arrives (a lost `tokio::select!`
