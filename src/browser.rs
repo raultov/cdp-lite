@@ -99,6 +99,29 @@ impl BrowserClient {
     /// The client must already be connected to a browser endpoint; a
     /// page-level client built with [`CdpClient::new`] will reject the
     /// `Target` commands this type relies on.
+    ///
+    /// When your browser host provides a complete browser-level WebSocket URL,
+    /// use [`CdpClient::connect`] directly instead of HTTP discovery. Pass the
+    /// URL unchanged, including its path and query parameters. For example, a
+    /// [Cloudbrowser virtual browser](https://cloudbrowser.tv/virtual-browser)
+    /// can provide an authenticated `wss://` URL. Keep such URLs in secrets and
+    /// avoid logging them or raw connection errors.
+    ///
+    /// ```no_run
+    /// use cdp_lite::{browser::BrowserClient, client::CdpClient};
+    /// use std::time::Duration;
+    ///
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let endpoint = std::env::var("BROWSER_CDP_URL")?;
+    ///     let connection = CdpClient::connect(&endpoint, Duration::from_secs(5))
+    ///         .await
+    ///         .map_err(|_| "Could not connect to the browser endpoint")?;
+    ///     let browser = BrowserClient::from_client(connection);
+    ///     println!("{} tab(s)", browser.list_tabs().await?.len());
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn from_client(client: CdpClient) -> Self {
         Self { client }
     }

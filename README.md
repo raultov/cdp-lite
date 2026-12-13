@@ -114,6 +114,10 @@ docs.close().await?;    // or browser.close_tab(id)
 | `Tab::on_domain(d)` / `Tab::events()` | Stream that tab's events |
 | `Tab::activate()` / `close()` / `detach()` | Focus, close, or stop listening |
 
+If your browser host already provides a full browser-level WebSocket URL, see
+[`BrowserClient::from_client`](https://docs.rs/cdp-lite/latest/cdp_lite/browser/struct.BrowserClient.html#method.from_client)
+for a direct-connection example.
+
 > **Backwards compatible:** this is purely additive. `CdpClient::new` still connects straight to a
 > page target and never puts a `sessionId` on the wire, so existing code behaves exactly as before.
 
