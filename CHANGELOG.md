@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-24
+
+### Fixed
+
+- Dropping every clone of a client (each `BrowserClient` and `Tab` holds one)
+  did not close its connection: the socket and its reader task stayed until the
+  process ended, and Chrome kept the client's sessions, so a page its debugger
+  had paused stayed frozen. The socket is now closed once the commands already
+  queued are written (#4).
+
+### Changed
+
+- An `EventFilter` or a `subscribe()` receiver kept after the last client was
+  dropped went on getting events; its stream now ends. Keep a client for as
+  long as you read events.
+
 ## [0.3.3] - 2026-12-04
 
 ### Fixed
@@ -154,7 +170,9 @@ First published release.
 - Usage examples: `simple`, `filter_domains`, `runtime_usage`,
   `breakpoints_usage`, `proxy_usage`.
 
-[Unreleased]: https://github.com/raultov/cdp-lite/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/raultov/cdp-lite/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/raultov/cdp-lite/compare/v0.3.3...v0.3.4
+[0.3.3]: https://github.com/raultov/cdp-lite/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/raultov/cdp-lite/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/raultov/cdp-lite/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/raultov/cdp-lite/compare/v0.2.0...v0.3.0
