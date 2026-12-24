@@ -170,6 +170,17 @@ It queues the command and returns immediately, without registering a reply slot:
 tab.send_raw_command_no_reply("Emulation.clearDeviceMetricsOverride", NoParams)?;
 ```
 
+### Closing a connection
+
+A connection closes when the last handle to it is dropped: `CdpClient` and its
+clones, and the `BrowserClient` and `Tab`s that share it. Commands already
+queued are written first. Chrome then ends the sessions of that connection: a
+page its debugger had paused runs again, and a browser context created with
+`disposeOnDetach` is disposed of. The tabs themselves stay open.
+
+An event stream (`on_domain`, `events`, `subscribe`) does not keep the
+connection open: it ends with it. Keep a handle for as long as you read events.
+
 ### Event loss and `CdpError::Lagged`
 
 One connection carries the events of every domain of every attached tab through
