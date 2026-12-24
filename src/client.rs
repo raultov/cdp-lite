@@ -56,6 +56,13 @@ fn websocket_config() -> WebSocketConfig {
 /// why command ids are allocated globally rather than per session.
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<WsResponse>>>>;
 
+/// A connection to one CDP endpoint; clones share it.
+///
+/// Dropping the last clone closes the connection, once the commands already
+/// queued are written ([`crate::browser::BrowserClient`] and
+/// [`crate::tab::Tab`] each hold a clone). Chrome then ends the sessions of
+/// the connection, and the event streams taken from it end too: keep a clone
+/// for as long as you read them.
 #[derive(Clone)]
 pub struct CdpClient {
     command_tx: mpsc::UnboundedSender<String>,
@@ -127,6 +134,10 @@ impl CdpClient {
         })
     }
 
+    /// Receives every event of the connection.
+    ///
+    /// The receiver does not keep the connection open: it is closed once the
+    /// last clone of the client is dropped.
     pub fn subscribe(&self) -> broadcast::Receiver<WsResponse> {
         self.event_tx.subscribe()
     }
@@ -311,6 +322,10 @@ fn effective_capacity(capacity: usize) -> usize {
 ///
 /// Owning the sink here is what lets [`CdpClient`] stay `Clone`: every clone
 /// pushes into the same queue instead of sharing a locked sink.
+///
+/// The queue ends when the last clone is dropped. The socket is closed then:
+/// the reader task owns its other half, and would keep the connection, and
+/// Chrome's sessions, open for as long as the browser does.
 async fn write_commands(
     mut ws_sink: SplitSink<CdpWebSocket, Message>,
     mut command_rx: mpsc::UnboundedReceiver<String>,
@@ -327,6 +342,9 @@ async fn write_commands(
     if let Err(e) = result {
         error!("Fatal error in CDP Writer task: {}", e);
     }
+
+    // The reader task ends once the peer closes its side too.
+    let _ = ws_sink.close().await;
 }
 
 /// Reader task: demultiplexes everything the browser sends back. A message
@@ -524,6 +542,59 @@ mod tests {
         assert_eq!(event.params.unwrap()["text"], "c\u{FFFD}");
         // And the connection is still up
         assert!(client.is_alive.load(Ordering::SeqCst));
+    }
+
+    /// Dropping every clone of a client ends its connection, and with it the
+    /// event streams taken from it: the socket and its reader task stayed for
+    /// the life of the process, and Chrome kept the client's sessions (#4).
+    #[tokio::test]
+    async fn test_dropped_client_closes_its_connection() {
+        use tokio::net::TcpListener;
+        // Given a client, a clone of it and an event stream, connected to a
+        // server that reads until the connection ends
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut commands = Vec::new();
+            while let Some(Ok(message)) = socket.next().await {
+                if let Message::Text(command) = message {
+                    commands.push(command.to_string());
+                }
+            }
+            commands
+        });
+        let client = CdpClient::connect(&format!("ws://{address}"), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let clone = client.clone();
+        let mut events = client.on_domain("Page");
+
+        // When one is dropped, Then the connection stays
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!server.is_finished());
+
+        // When the last one is, right after queueing a command
+        clone
+            .send_raw_command_no_reply("Page.enable", NoReplyParams {})
+            .unwrap();
+        drop(clone);
+
+        // Then the command is still written, and the connection ends
+        let commands = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("still open 2 s after the last client was dropped")
+            .unwrap();
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].contains("Page.enable"));
+
+        // And so does the event stream
+        let event = timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("the event stream should end with the connection");
+        assert!(event.is_none());
     }
 
     #[tokio::test]

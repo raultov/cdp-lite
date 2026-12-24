@@ -13,7 +13,9 @@ use std::fmt;
 /// tab only. Cloning a `Tab` is cheap and every clone drives the same tab.
 ///
 /// Dropping a `Tab` neither closes nor detaches it; call [`Tab::close`] or
-/// [`Tab::detach`] explicitly.
+/// [`Tab::detach`] explicitly. Dropping the last handle to the connection (a
+/// `Tab`, a [`crate::browser::BrowserClient`] or a [`CdpClient`]) closes it,
+/// which detaches every tab but leaves them open.
 #[derive(Clone)]
 pub struct Tab {
     client: CdpClient,
