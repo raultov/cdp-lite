@@ -143,6 +143,17 @@ A connection accepts WebSocket messages up to `client::MAX_MESSAGE_SIZE`
 WebSocket library's default 16 MiB frame limit used to close the connection on
 a larger reply (a huge `Runtime.evaluate` result, a big page or script source).
 
+### Deeply nested messages
+
+serde_json refuses JSON nested 128 levels deep or more by default, and a message
+that describes a tree nests with it: `DOM.getDocument` with `depth: -1` takes two
+levels per level of the page, so one some 60 elements deep was enough to lose the
+reply. A connection reads messages up to 320 levels deep. Chrome sends no more
+than some 300 (measured on 158): past that a command fails with Chrome's own
+error (`CBOR: stack limit exceeded`), and an event (`DOM.setChildNodes`, after
+`DOM.requestChildNodes` with `depth: -1`) crashes the tab. For a page that deep
+ask for something flat, such as `DOMSnapshot.captureSnapshot`.
+
 ### Lone surrogates and unparsable messages
 
 A page can hold a string with half of a UTF-16 surrogate pair (`'a\ud800'`),
@@ -152,7 +163,9 @@ console message), used to end the connection. Every message now has each lone
 surrogate escape replaced by `\ufffd` (U+FFFD) before it is parsed, as
 `String.prototype.toWellFormed` does in the page; a surrogate pair is kept. A
 message that still cannot be parsed is logged (its size, never its content)
-and skipped: it no longer closes the connection.
+and skipped: it no longer closes the connection. If it answers a command, that
+command fails at once with `CdpError::UnreadableReply`, which gives the reason.
+Chrome has run it by then: sending it again repeats its effects.
 
 ### Fire-and-forget commands and cancellation
 
