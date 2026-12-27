@@ -1,5 +1,6 @@
 use crate::error::{CdpError, CdpResult};
 use crate::event_filter::EventFilter;
+use crate::nesting::parse;
 use crate::protocol::{WsCommand, WsResponse};
 use crate::rest_client::get_websocket_url;
 use crate::well_formed::well_formed;
@@ -355,10 +356,10 @@ async fn write_commands(
 }
 
 /// Reader task: demultiplexes everything the browser sends back. A message
-/// is read with its lone surrogate escapes replaced ([`well_formed`]), and
-/// one that still cannot be parsed only fails the command it answers
-/// ([`fail_unreadable`]): a single message must never end the connection, and
-/// fail every pending command with it.
+/// is read with its lone surrogate escapes replaced ([`well_formed`]) and as
+/// deep as Chrome nests it ([`parse`]), and one that still cannot be parsed
+/// only fails the command it answers ([`fail_unreadable`]): a single message
+/// must never end the connection, and fail every pending command with it.
 async fn read_messages(
     mut ws_source: SplitStream<CdpWebSocket>,
     pending_requests: PendingRequests,
@@ -371,7 +372,7 @@ async fn read_messages(
 
             if let Message::Text(received_text) = msg {
                 let text = well_formed(&received_text);
-                match serde_json::from_str::<WsResponse>(&text) {
+                match parse(&text) {
                     Ok(response) => route_message(response, &pending_requests, &event_tx, &text)?,
                     // Never the content: messages can carry page data.
                     Err(error) => {
@@ -644,6 +645,41 @@ mod tests {
             .send_raw_command("DOM.enable", serde_json::json!({}))
             .await
             .expect("the flat reply");
+    }
+
+    /// A reply and an event nested as deep as Chrome sends them (some 300
+    /// levels of JSON) arrive whole: over 127 the command timed out and the
+    /// event was lost (#5).
+    #[tokio::test]
+    async fn test_deep_messages_are_received() {
+        // Given a server that answers with an event and a reply 300 levels deep
+        let url = server_answering(|id, _| {
+            let nodes = nested(298);
+            vec![
+                format!(r#"{{"method":"DOM.setChildNodes","params":{{"nodes":{nodes}}}}}"#),
+                format!(r#"{{"id":{id},"result":{{"nodes":{nodes}}}}}"#),
+            ]
+        })
+        .await;
+        let client = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let mut events = client.on_domain("DOM");
+
+        // When a command gets them
+        let reply = client
+            .send_raw_command("DOM.requestChildNodes", serde_json::json!({"depth": -1}))
+            .await;
+
+        // Then both arrive whole
+        let reply = reply.expect("the reply should arrive");
+        assert_eq!(reply.result.unwrap()["nodes"].to_string(), nested(298));
+        let event = timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("an event within 2 s")
+            .expect("the stream is open")
+            .expect("not a lag");
+        assert_eq!(event.params.unwrap()["nodes"].to_string(), nested(298));
     }
 
     /// Dropping every clone of a client ends its connection, and with it the

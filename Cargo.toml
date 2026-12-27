@@ -22,7 +22,7 @@ futures-util = { version = "0.3.31", default-features = false, features = ["sink
 
 # Serialization
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = { version = "1.0.149", features = ["unbounded_depth"] }
 
 # HTTP client for fetching the WebSocket URL (if used in your rest_client)
 reqwest = { version = "0.13.1", features = ["json"] }

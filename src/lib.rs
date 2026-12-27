@@ -93,6 +93,7 @@ pub mod browser;
 pub mod client;
 pub mod error;
 pub mod event_filter;
+mod nesting;
 pub mod protocol;
 mod rest_client;
 pub mod tab;
