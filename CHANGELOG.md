@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-27
+
+### Fixed
+
+- A message nested 128 levels of JSON deep or more, which serde_json refuses by
+  default, was dropped: a reply left its command to its timeout, as if Chrome
+  had not answered, and an event was lost without a word. `DOM.getDocument` with
+  `depth: -1` on a page some 60 elements deep was enough, and so were
+  `Runtime.evaluate` with `returnByValue` of a value nested 125 levels deep and
+  `HeapProfiler.stopSampling` after a recursion of some 60 calls, whose profile
+  was lost. Messages up to 320 levels deep are now read; Chrome sends no more
+  than some 300 (#5).
+- A command whose reply still cannot be parsed fails at once, with the reason,
+  instead of at its timeout (#5).
+
+### Added
+
+- `CdpError::UnreadableReply { method, source }`, the error of such a command,
+  which was `CdpError::Timeout`. Chrome has run it by then.
+
 ## [0.3.4] - 2026-12-24
 
 ### Fixed
@@ -170,7 +190,8 @@ First published release.
 - Usage examples: `simple`, `filter_domains`, `runtime_usage`,
   `breakpoints_usage`, `proxy_usage`.
 
-[Unreleased]: https://github.com/raultov/cdp-lite/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/raultov/cdp-lite/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/raultov/cdp-lite/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/raultov/cdp-lite/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/raultov/cdp-lite/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/raultov/cdp-lite/compare/v0.3.1...v0.3.2
