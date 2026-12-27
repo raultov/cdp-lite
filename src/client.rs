@@ -5,7 +5,7 @@ use crate::rest_client::get_websocket_url;
 use crate::well_formed::well_formed;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,12 +49,15 @@ fn websocket_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_MESSAGE_SIZE))
 }
 
+/// What answers a command: its response, or why that could not be parsed.
+type Reply = serde_json::Result<WsResponse>;
+
 /// Commands awaiting the response that carries their `id`.
 ///
 /// One map per connection, shared with the reader task: a browser-level
 /// connection routes the responses of every attached tab through it, which is
 /// why command ids are allocated globally rather than per session.
-type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<WsResponse>>>>;
+type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
 
 /// A connection to one CDP endpoint; clones share it.
 ///
@@ -269,7 +272,11 @@ impl CdpClient {
         })?;
 
         match timeout(self.default_timeout, rx).await {
-            Ok(Ok(response)) => {
+            Ok(Ok(Err(source))) => Err(CdpError::UnreadableReply {
+                method: method.to_string(),
+                source,
+            }),
+            Ok(Ok(Ok(response))) => {
                 if let Some(error_obj) = response.error {
                     return Err(CdpError::ProtocolError {
                         code: error_obj["code"].as_i64().unwrap_or(-1),
@@ -349,8 +356,9 @@ async fn write_commands(
 
 /// Reader task: demultiplexes everything the browser sends back. A message
 /// is read with its lone surrogate escapes replaced ([`well_formed`]), and
-/// one that still cannot be parsed is skipped: a single message must never
-/// end the connection, and fail every pending command with it.
+/// one that still cannot be parsed only fails the command it answers
+/// ([`fail_unreadable`]): a single message must never end the connection, and
+/// fail every pending command with it.
 async fn read_messages(
     mut ws_source: SplitStream<CdpWebSocket>,
     pending_requests: PendingRequests,
@@ -366,10 +374,13 @@ async fn read_messages(
                 match serde_json::from_str::<WsResponse>(&text) {
                     Ok(response) => route_message(response, &pending_requests, &event_tx, &text)?,
                     // Never the content: messages can carry page data.
-                    Err(error) => debug!(
-                        "Discarded an unparsable CDP message of {} bytes: {error}",
-                        text.len()
-                    ),
+                    Err(error) => {
+                        debug!(
+                            "Discarded an unparsable CDP message of {} bytes: {error}",
+                            text.len()
+                        );
+                        fail_unreadable(&text, error, &pending_requests)?;
+                    }
                 }
             }
         }
@@ -400,18 +411,7 @@ fn route_message(
     raw_message: &str,
 ) -> CdpResult<()> {
     if let Some(id) = response.id {
-        let mut map = pending_requests.lock().map_err(|_| {
-            CdpError::InternalError(
-                "Could not acquire mutex lock on pending requests cloned map".to_string(),
-            )
-        })?;
-
-        if let Some(responder) = map.remove(&id) {
-            trace!("Received expected id {} from CDP", id);
-            let _ = responder.send(response);
-        } else {
-            trace!("Discarded message with id {} (no listener found)", id);
-        }
+        deliver(id, Ok(response), pending_requests)?;
     } else if let Some(ref method) = response.method {
         trace!("CDP Event: {}", method);
         let _ = event_tx.send(response.clone());
@@ -423,6 +423,45 @@ fn route_message(
     }
 
     Ok(())
+}
+
+/// Gives `reply` to the command `id`, if it is still waiting for it.
+fn deliver(id: u64, reply: Reply, pending_requests: &PendingRequests) -> CdpResult<()> {
+    let mut map = pending_requests.lock().map_err(|_| {
+        CdpError::InternalError(
+            "Could not acquire mutex lock on pending requests cloned map".to_string(),
+        )
+    })?;
+
+    if let Some(responder) = map.remove(&id) {
+        trace!("Received expected id {} from CDP", id);
+        let _ = responder.send(reply);
+    } else {
+        trace!("Discarded message with id {} (no listener found)", id);
+    }
+
+    Ok(())
+}
+
+/// The `id` of a message that cannot be parsed. serde_json skips the fields
+/// not named here, however deep they nest.
+#[derive(Deserialize)]
+struct MessageId {
+    id: Option<u64>,
+}
+
+/// Fails the command that `text`, an unparsable message, answers: it would
+/// wait for its whole timeout. A message without an `id` that can be read (an
+/// event, or no JSON at all) answers none.
+fn fail_unreadable(
+    text: &str,
+    error: serde_json::Error,
+    pending_requests: &PendingRequests,
+) -> CdpResult<()> {
+    match serde_json::from_str(text) {
+        Ok(MessageId { id: Some(id) }) => deliver(id, Err(error), pending_requests),
+        _ => Ok(()),
+    }
 }
 
 /// Wakes every caller still waiting for a response once the socket is gone.
@@ -542,6 +581,69 @@ mod tests {
         assert_eq!(event.params.unwrap()["text"], "c\u{FFFD}");
         // And the connection is still up
         assert!(client.is_alive.load(Ordering::SeqCst));
+    }
+
+    /// The URL of a server that answers each command with the frames `answer`
+    /// makes of its id and method.
+    async fn server_answering(
+        answer: impl Fn(u64, &str) -> Vec<String> + Send + 'static,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(command))) = socket.next().await {
+                let command: Value = serde_json::from_str(&command).unwrap();
+                let (id, method) = (command["id"].as_u64(), command["method"].as_str());
+                for frame in answer(id.unwrap(), method.unwrap()) {
+                    socket.send(Message::text(frame)).await.unwrap();
+                }
+            }
+        });
+        format!("ws://{address}")
+    }
+
+    /// The JSON of an array nested `levels` deep.
+    fn nested(levels: usize) -> String {
+        "[".repeat(levels) + &"]".repeat(levels)
+    }
+
+    /// A reply that cannot be parsed (here, nested too deep) fails its command
+    /// at once and says why: it waited for its whole timeout, as if Chrome had
+    /// not answered (#5).
+    #[tokio::test]
+    async fn test_unreadable_reply_fails_its_command_at_once() {
+        // Given a server that answers one method with a reply nested 1 000
+        // levels deep, the id after it, and any other with a flat one
+        let url = server_answering(|id, method| {
+            let levels = if method == "DOM.getDocument" { 1000 } else { 1 };
+            let tree = nested(levels);
+            vec![format!(r#"{{"result":{{"tree":{tree}}},"id":{id}}}"#)]
+        })
+        .await;
+        let client = CdpClient::connect(&url, Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        // When a command gets the deep one
+        let command = client.send_raw_command("DOM.getDocument", serde_json::json!({}));
+        let error = timeout(Duration::from_secs(5), command)
+            .await
+            .expect("an answer long before the 60 s timeout")
+            .expect_err("a reply that deep is not read");
+
+        // Then it fails naming the command and the reason
+        assert_eq!(
+            error.to_string().split(" at line").next(),
+            Some("The reply to DOM.getDocument could not be read: recursion limit exceeded")
+        );
+        assert!(matches!(error, CdpError::UnreadableReply { .. }));
+        // And the connection goes on
+        client
+            .send_raw_command("DOM.enable", serde_json::json!({}))
+            .await
+            .expect("the flat reply");
     }
 
     /// Dropping every clone of a client ends its connection, and with it the
@@ -747,7 +849,7 @@ mod tests {
             ..Default::default()
         };
 
-        responder.send(error_response).unwrap();
+        responder.send(Ok(error_response)).unwrap();
 
         // Verify the client mapped the JSON to the CdpError enum
         let result = handle.await.unwrap();

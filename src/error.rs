@@ -43,6 +43,15 @@ pub enum CdpError {
     /// to resynchronise that state from the source rather than trust the cache.
     #[error("Event stream lagged: {skipped} events were dropped")]
     Lagged { skipped: u64 },
+
+    /// Chrome answered the command, but its reply could not be parsed.
+    ///
+    /// The command has run: sending it again repeats its effects.
+    #[error("The reply to {method} could not be read: {source}")]
+    UnreadableReply {
+        method: String,
+        source: serde_json::Error,
+    },
 }
 
 pub type CdpResult<T> = Result<T, CdpError>;
